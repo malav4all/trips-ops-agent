@@ -1,0 +1,8 @@
+langchain>=1.5
+langchain-openai
+langgraph
+fastapi
+uvicorn
+httpx
+python-dotenv
+pytest
