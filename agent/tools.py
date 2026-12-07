@@ -1,3 +1,14 @@
+"""Tools for the trips agent.
+
+The dashboard API returns ONE big response (the real one has 800+ heatmap
+locations and ~100 trend points). Sending all of that to the LLM on every
+question would be slow, costly and confusing. So each tool calls the same
+endpoint but returns only the slice the question needs. That's context
+engineering.
+
+All tools are read-only.
+"""
+
 import json
 import os
 import threading
@@ -24,7 +35,8 @@ def _headers() -> dict:
 api: httpx.Client = httpx.Client(base_url=API_BASE_URL, timeout=30, headers=_headers())
 
 _cache: dict[tuple[str, str], tuple[float, dict]] = {}
-_lock = threading.Lock()
+_locks: dict[tuple[str, str], threading.Lock] = defaultdict(threading.Lock)
+_locks_guard = threading.Lock()
 
 
 class ToolError(Exception):
@@ -42,11 +54,14 @@ def _to_api_dt(value: str, end_of_day: bool) -> str:
 def fetch_dashboard(from_date: str, to_date: str) -> dict:
     """Call /trips/dashboard once per date range; reuse the result for 60s.
 
-    The agent may run several tools in parallel for the same range. The lock
-    makes them wait for one API call instead of each making its own.
+    The agent may run several tools in parallel. There is one lock PER date range:
+    tools asking for the same range wait for one shared API call, while different
+    ranges (e.g. today vs yesterday) are fetched at the same time.
     """
     key = (_to_api_dt(from_date, False), _to_api_dt(to_date, True))
-    with _lock:
+    with _locks_guard:
+        lock = _locks[key]
+    with lock:
         return _fetch_locked(key)
 
 
@@ -178,8 +193,9 @@ def top_locations(
 
 @tool
 def search_location(name_contains: str, from_date: str, to_date: str) -> str:
-    """Find locations whose name contains some text (case-insensitive), e.g.
-    'Kolkata' or 'Dairy', with their trip counts."""
+    """Find LOCATIONS (sites) whose name contains some text (case-insensitive),
+    e.g. 'Kolkata' or 'Dairy', with their trip counts. Only for place names:
+    it cannot look up a trip id or a vehicle number."""
     def pick(d):
         q = name_contains.lower().strip()
         matches = [s for s in d["heatmap"] if q in s["name"].lower()]
