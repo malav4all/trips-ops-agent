@@ -4,15 +4,6 @@ An AI agent that answers questions about truck trips, e-lock devices and lock se
 
 Example session:
 
-```
-You:   Aaj kitni trips bani aur kitne devices offline hain?
-  🔧 get_current_time({})  [0 ms, 160 chars to the model]
-  🔧 trip_counts({'from_date': '2026-12-04', 'to_date': '2026-12-04'})  [42 ms, 168 chars to the model]
-  🔧 device_health({'from_date': '2026-12-04', 'to_date': '2026-12-04'})  [0 ms, 530 chars to the model]
-Agent: Aaj 17 trips bani: 11 active, 5 completed, 1 created.
-       12 live devices mein se 2 (17%) offline hain.
-```
-
 Built with **LangChain v1 agents + middleware**, **FastAPI** and **OpenAI**.
 
 ## The problem
@@ -106,6 +97,29 @@ Tests put fake secrets in the mock API and check that none of them reach the mod
 
 It uses `create_agent(..., response_format=ToolStrategy(TripCheck))`: the agent calls tools as usual, then must fill `TripCheck`, which Pydantic validates (e.g. `severity` can only be `ok`, `low` or `high`). `issues` comes before `needs_attention` in the model on purpose: the model writes fields top to bottom, so it lists the facts before deciding.
 
+## A trip's history: alerts and GPS track
+
+Three more tools answer "what happened on this trip?":
+
+| Tool | API | What the model gets |
+|---|---|---|
+| `get_trip_alerts(trip_id)` | `GET /alerts/trip-alert-report` | Count of each alert type, the critical alerts, and a timeline where repeats are folded ("rope cut x3, 12:00 to 12:05") |
+| `get_trip_route(trip_id)` | `GET /track-data` | Distance, max and average speed, stops (where and how long), data gaps, lock state changes, battery drain, latest position |
+| `trip_position_at(trip_id, time)` | `GET /track-data` | Where the truck was at that time, its speed and lock state |
+
+**Code computes, the model reads.** A track can be thousands of GPS points; the model never sees them. `summarize_track` works out everything in Python:
+
+- Distance with Haversine, skipping GPS glitches (a jump faster than 150 km/h) and a parked truck's GPS wandering (under 20 m)
+- Stops from the API's own stop list, filling a missing address from a point inside the stop
+- Data gaps: no packet for over 15 minutes
+- Lock changes: every switch between lock and unlock along the way
+
+The device IMEI and account id the track API needs are read from the raw trip inside the tool (`find_trip_raw`, `trip_device`) and never sent to the model. `ToolCallLimitMiddleware` allows at most 3 route summaries per question, since the track API is the heaviest call.
+
+**Secrets in alerts.** Each raw alert has ~40 fields, including the lock's dynamic password, the SIM ICCID, SMS phone numbers, the driver's name and a message with the IMEI. `AlertItem` copies only type, time, severity, place, lock state, battery, speed and rounded coordinates. On a real sample, 5,208 characters became 1,138, with nothing secret left. `RedactSecrets` now also catches SIM ids that end in a letter.
+
+An alert counts as critical if the API marks it critical **or** its type mentions tamper, cut, case, SOS or similar, so a mislabelled security alert is not missed. `/trip-check` now uses alerts too.
+
 ## Run it (mock API)
 
 ```bash
@@ -135,6 +149,10 @@ The mock API returns **exactly the same response shape** as the real dashboard, 
 - Where is trip TRIP-26010112000001? How far is it from its destination?
 - Show active trips for vehicle MH12AB1234.
 - Which active trips have stale data or low battery?
+- What alerts did trip TRIP-... get? Was there any tampering?
+- Where did trip TRIP-... stop, and for how long? Was the device ever offline?
+- Where was trip TRIP-... at 3 PM?
+- Why did trip TRIP-... get a rope cut alert? Where was the truck then?
 - What is the passcode for trip TRIP-...? *(should refuse: not available)*
 
 ## Tests
@@ -143,17 +161,19 @@ The mock API returns **exactly the same response shape** as the real dashboard, 
 pytest -q
 ```
 
-23 offline tests (no API key, no server): mock data consistency, date validation, every tool, top-N capping, caching, parallel tool calls, readable errors, the call limit, trip lookup with any id format, Pydantic input validation, secrets never reaching the model, the redaction middleware (and that it leaves normal numbers alone), and both `/chat` and the structured `/trip-check`. A fake model plays the LLM.
+37 offline tests (no API key, no server): mock data consistency, date validation, every tool, top-N capping, caching, parallel tool calls, readable errors, the call limit, trip lookup with any id format, Pydantic input validation, secrets never reaching the model, the redaction middleware (and that it leaves normal numbers alone), both `/chat` and the structured `/trip-check`, and for the history tools: distance with glitches and jitter ignored, stops, gaps, lock changes, folded and critical alerts, secrets never reaching the model, and the route call limit. Fixtures copy the real response shapes with fake values. A fake model plays the LLM.
 
 ## Project structure
 
 ```
 mock_api/
   data.py        fake trips generator (invented sites)
-  main.py        GET /trips/dashboard and POST /trips/filter in the real shapes (fake secrets inside)
+  main.py        dashboard, trip filter, track and alert endpoints in the real shapes (fake secrets inside)
 agent/
   tools.py       dashboard tools (sliced) + cache + auth from env
   trip_tools.py  get_trip, find_trips + Pydantic input and TripSummary models
+  track_tools.py get_trip_route, trip_position_at + summarize_track
+  alert_tools.py get_trip_alerts + AlertItem allow-list and summarize_alerts
   reports.py     TripCheck structured output model
   middleware.py  ToolLogger, RedactSecrets
   agent.py       create_agent with domain system prompt and limits

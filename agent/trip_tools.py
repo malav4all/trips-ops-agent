@@ -250,24 +250,67 @@ def get_trip(trip_id: str, from_date: Optional[str] = None) -> str:
     """Get the current status of ONE trip by its trip id: where it is, lock state,
     battery, GPS, last update and distance to destination. Use for 'where is trip X'
     or 'what is the status of trip X'."""
-    wanted = normalize_trip_id(trip_id)
-    if not wanted:
-        return "Error: empty trip id"
-    from_dt, to_dt = _default_range(from_date, None, days=30)
     try:
-        payload = filter_trips(wanted, ALL_STATUSES, from_dt, to_dt, page=1, limit=5)
-        trips = (payload.get("data") or {}).get("data") or []
+        raw, searched_from = find_trip_raw(trip_id, from_date)
     except base.ToolError as e:
         return f"Error: {e}"
     except (KeyError, TypeError, ValueError) as e:
         return f"Error: unexpected API response shape ({e})"
-
-    exact = [t for t in trips if normalize_trip_id(t.get("tripId", "")) == wanted]
-    if not exact:
-        return json.dumps({"found": False, "searched_from": from_dt,
+    if raw is None:
+        return json.dumps({"found": False, "searched_from": searched_from,
                            "note": "No trip with this id in the range. It may be older or the id may be wrong."})
-    return json.dumps({"found": True, "trip": TripSummary.from_api(exact[0]).model_dump(exclude_none=True)},
+    return json.dumps({"found": True, "trip": TripSummary.from_api(raw).model_dump(exclude_none=True)},
                       ensure_ascii=False)
+
+
+def find_trip_raw(trip_id: str, from_date: Optional[str] = None) -> tuple[Optional[dict], str]:
+    """Internal helper (NOT a tool): the full raw trip, for other tools that need
+    fields the model must never see, such as the device IMEI and account id.
+    Returns (raw trip or None, the from-date searched)."""
+    wanted = normalize_trip_id(trip_id)
+    if not wanted:
+        raise base.ToolError("empty trip id")
+    from_dt, to_dt = _default_range(from_date, None, days=30)
+    payload = filter_trips(wanted, ALL_STATUSES, from_dt, to_dt, page=1, limit=5)
+    trips = (payload.get("data") or {}).get("data") or []
+    exact = [t for t in trips if normalize_trip_id(t.get("tripId", "")) == wanted]
+    return (exact[0] if exact else None), from_dt
+
+
+def trip_window(raw: dict, max_hours: int) -> tuple[datetime, datetime, bool]:
+    """Trip start (creation, IST) to its end (close/cancel) or now, capped to the last
+    `max_hours`. Returns (start, end, was_capped)."""
+    now = datetime.now(base.IST).replace(tzinfo=None)
+    stamps = raw.get("timestamps") or {}
+    start = _parse_ist(((stamps.get("create") or {}).get("timestamp"))) or (now - timedelta(hours=max_hours))
+    end = now
+    for key in ("close", "cancel"):
+        closed = stamps.get(key)
+        if isinstance(closed, dict) and closed.get("timestamp"):
+            end = _parse_utc_as_ist(closed["timestamp"]) or end
+    capped = end - start > timedelta(hours=max_hours)
+    if capped:
+        start = end - timedelta(hours=max_hours)
+    return start, end, capped
+
+
+def _parse_utc_as_ist(value: str) -> Optional[datetime]:
+    """'2026-12-07T16:25:38.361Z' (UTC) -> naive IST datetime."""
+    try:
+        utc = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return utc.astimezone(base.IST).replace(tzinfo=None)
+    except ValueError:
+        return _parse_ist(value)
+
+
+def trip_device(raw: dict) -> tuple[Optional[str], Optional[str]]:
+    """(primary device IMEI, account code like ACC9001). Internal only."""
+    imei = ((raw.get("devices") or {}).get("primary") or {}).get("deviceId") \
+        or (raw.get("trackData") or {}).get("deviceImei")
+    account = (raw.get("deviceAccountDetails") or {}).get("accountId") \
+        or (raw.get("tripAccountDetail") or {}).get("accountId") \
+        or (raw.get("trackData") or {}).get("account")
+    return imei, account
 
 
 TRIP_TOOLS = [find_trips, get_trip]

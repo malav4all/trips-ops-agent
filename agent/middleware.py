@@ -12,7 +12,7 @@ EventSink = Callable[[dict], None]
 SECRET_PATTERNS = [
     (re.compile(r'"(dynamicPassword|password|passcode|otp|token|authorization)"\s*:\s*"[^"]*"', re.I),
      r'"\1": "[REDACTED]"'),
-    (re.compile(r"(?<!\d)89\d{17,18}(?!\d)"), "[ICCID]"),         # SIM card numbers
+    (re.compile(r"(?<![\dA-Za-z])89\d{16,18}[0-9A-Fa-f]?(?![\dA-Za-z])"), "[ICCID]"),  # SIM card numbers (may end in a hex digit)
     (re.compile(r"(?<![\d.])(?:\+?91[- ]?)?[6-9]\d{9}(?![\d.])"), "[PHONE]"),  # Indian mobile numbers
     (re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}"), "Bearer [REDACTED]"),
 ]

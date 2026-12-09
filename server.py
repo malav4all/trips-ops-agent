@@ -59,7 +59,8 @@ def trip_check(req: TripCheckRequest):
     agent = build_agent(on_tool_event=events.append, response_format=trip_check_format())
     result = agent.invoke({"messages": [{
         "role": "user",
-        "content": f"Check the health of trip {req.trip_id}. Use get_trip, then fill the TripCheck.",
+        "content": (f"Check the health of trip {req.trip_id}. Use get_trip for its live status and "
+                    "get_trip_alerts for critical alerts, then fill the TripCheck."),
     }]})
     check = result.get("structured_response")
     if check is None:

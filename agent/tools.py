@@ -88,6 +88,25 @@ def _fetch_locked(key: tuple[str, str]) -> dict:
     return data
 
 
+def get_json(path: str, params: dict) -> dict:
+    """GET any endpoint with the shared client; errors become ToolError with a readable message."""
+    params = {k: v for k, v in params.items() if v is not None}
+    try:
+        response = api.get(path, params=params)
+    except httpx.HTTPError as e:
+        raise ToolError(f"API not reachable ({type(e).__name__}). Is the API running?")
+    if response.status_code == 401:
+        raise ToolError("API says 401 Unauthorized: the API_TOKEN is missing or expired.")
+    if response.status_code >= 400:
+        try:
+            body = response.json()
+            detail = body.get("detail") or body.get("message") or response.text
+        except ValueError:
+            detail = response.text
+        raise ToolError(f"API error {response.status_code}: {detail}")
+    return response.json()
+
+
 def _run(from_date: str, to_date: str, pick) -> str:
     """Fetch, keep only what `pick` returns, and always give the model readable text."""
     try:

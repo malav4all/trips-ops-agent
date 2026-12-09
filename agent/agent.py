@@ -7,7 +7,9 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 
+from agent.alert_tools import ALERT_TOOLS
 from agent.middleware import EventSink, RedactSecrets, ToolLogger
+from agent.track_tools import TRACK_TOOLS
 from agent.trip_tools import TRIP_TOOLS
 from agent.tools import ALL_TOOLS
 
@@ -40,6 +42,20 @@ Single trips:
   straight-line distance, not road distance.
 - Problems worth flagging on a trip: tampered, lock_state rope_cut or case tamper,
   battery below 25%, no GPS fix, stale data, or 'unlock' while still far from destination.
+
+A trip's history:
+- get_trip_alerts: what alerts the trip raised. 'critical' marks security alerts (tamper,
+  rope cut, case open). Trip created/activated, lock, and geofence in/out are normal events.
+  Leaving the source geofence after locking is the normal start of a journey.
+- get_trip_route: the GPS track summarized by code: distance, stops, data gaps (device
+  silent over 15 min), lock state changes and the latest position. Distance is from GPS
+  points, so it can be a little short of road distance. Covers at most the last 24 hours.
+- trip_position_at: where the truck was at a given time.
+- To explain an incident ("why was there a tamper alert?"), combine them: get_trip_alerts
+  for when it happened, then trip_position_at or get_trip_route for where the truck was and
+  whether it was stopped or offline around that time. Give times in IST.
+- A stop near the source or destination is normal; a long stop elsewhere, a data gap, or
+  an unlock away from the destination is worth flagging.
 
 What you cannot do:
 - You cannot change any data, cancel trips, or unlock devices.
@@ -74,15 +90,15 @@ def build_agent(
     """response_format: a Pydantic class (wrapped in a strategy) to get structured output
     in result["structured_response"] instead of only free text."""
     middleware = [
-
-        ToolLogger(on_event=on_tool_event),                    # custom: log every tool call
-        RedactSecrets(),                                       # custom: 2nd safety layer
-        ModelCallLimitMiddleware(run_limit=10, exit_behavior="end"),  # built-in: like MAX_STEPS
-        ToolCallLimitMiddleware(run_limit=12),                 # built-in: cap API calls per question
+        ToolLogger(on_event=on_tool_event),                   
+        RedactSecrets(),                                      
+        ModelCallLimitMiddleware(run_limit=10, exit_behavior="end"),
+        ToolCallLimitMiddleware(run_limit=12),               
+        ToolCallLimitMiddleware(tool_name="get_trip_route", run_limit=3),
     ]
     return create_agent(
         model=model or get_model(),
-        tools=ALL_TOOLS + TRIP_TOOLS,
+        tools=ALL_TOOLS + TRIP_TOOLS + TRACK_TOOLS + ALERT_TOOLS,
         system_prompt=SYSTEM_PROMPT,
         middleware=middleware,
         response_format=response_format,
